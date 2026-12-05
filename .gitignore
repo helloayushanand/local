@@ -1,0 +1,20 @@
+# Runtime and model weights (large)
+ollama/
+models/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Private data: chats and memories
+data/*.db
+data/*.db-*
+
+# Personal notes
+CLAUDE.md
+ideas.md
+
+# Secrets and local settings
+.env
+.claude/settings.local.json
