@@ -44,23 +44,33 @@ The context window is 8192 tokens (`NUM_CTX` in `app/memory.py`). Past about 70%
 
 ## Gateway
 
-Needs an API key of at least 16 characters.
+Callers need an API key, which you create in the key portal.
 
 ```powershell
 uv venv --python 3.12
 .\.venv\Scripts\Activate.ps1
 uv pip install -r gateway\requirements.txt
-$env:LLM_API_KEY = "replace-with-a-long-random-string"
 uvicorn gateway.main:app --host 127.0.0.1 --port 8001
 ```
 
-In a second terminal, with the same environment and key:
+Key portal, in a second terminal with the venv active. First create a `.env` file in the repository root with `PORTAL_USER` and `PORTAL_PASSWORD` (8 characters or more):
 
 ```powershell
+uvicorn gateway.admin:app --host 127.0.0.1 --port 8002
+```
+
+Create a key at http://127.0.0.1:8002, then test it from a third terminal:
+
+```powershell
+$env:LLM_API_KEY = "your-new-key"
 python gateway\try_it.py coding
 ```
 
-Endpoints: `/v1/chat/completions`, `/v1/models`, `/health`. So far only streaming chat in `coding` mode has been confirmed to work.
+Each key has an expiry, a per-minute request limit and a daily token limit. Only a hash of the key is stored, in `data/gateway.db`. The gateway also caps request size and reply length, runs one generation at a time and serves only the models in `modes.json`.
+
+Never expose port 8002: its login is a second safeguard for local use, not protection for the internet.
+
+Endpoints: `/v1/chat/completions`, `/v1/models`, `/health`. The key system and limits are new and not yet tested.
 
 Use a mode name as the `model`. Modes are defined in `gateway/modes.json`:
 
@@ -94,6 +104,6 @@ These runs did not set a context length. In the chat UI at 8192, `qwen3.5:9b` ta
 
 ## Security
 
-Both servers are meant for local use and listen on `127.0.0.1` only. The chat UI has no login. Do not expose either one to the internet as it is.
+All servers listen on `127.0.0.1` only. The chat UI (no login) and the key portal must never be exposed. Only the gateway (port 8001) is designed to be reached through a tunnel.
 
 Chats and memories are stored unencrypted in `data/chats.db`, which Git ignores.

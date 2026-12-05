@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; height: 100vh; display: grid; place-items: center; background: #212121; color: #ececec;
+         font: 15px/1.6 "Segoe UI", system-ui, sans-serif; }
+  form { width: min(320px, 90vw); display: flex; flex-direction: column; gap: 12px; }
+  input, button { font: inherit; color: #ececec; background: #2f2f2f; border: 1px solid #ffffff18;
+                  border-radius: 8px; padding: 9px 12px; }
+  button { background: #10a37f; cursor: pointer; }
+  #error { color: #e5a54b; min-height: 24px; font-size: 13px; }
+</style>
+</head>
+<body>
+<form id="form">
+  <h2>API key portal</h2>
+  <input id="username" placeholder="Username" aria-label="Username" autocomplete="username" required autofocus>
+  <input id="password" type="password" placeholder="Password" aria-label="Password" autocomplete="current-password" required>
+  <button>Sign in</button>
+  <div id="error" role="alert"></div>
+</form>
+<script>
+const $ = id => document.getElementById(id);
+$("form").onsubmit = async e => {
+  e.preventDefault();
+  $("error").textContent = "";
+  const res = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: $("username").value, password: $("password").value }) });
+  if (res.ok) location.reload();
+  else $("error").textContent = "Wrong username or password";
+};
+</script>
+</body>
+</html>
