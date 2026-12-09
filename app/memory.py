@@ -2,14 +2,11 @@
 import json
 import math
 import threading
-import urllib.request
 
-# Every chat-model call must use the same value, or Ollama reloads the model.
-NUM_CTX = 8192
+import backend
+
 embed_error = ""  # last embedding failure, shown in the UI
 
-OLLAMA = "http://127.0.0.1:11434"
-EMBED_MODEL = "nomic-embed-text"
 CORE = ("identity", "preference")  # always sent; other kinds only when relevant
 TOP_K = 5
 MIN_SCORE = 0.55  # untested starting value
@@ -56,28 +53,21 @@ def init(db_query):
     have = {row[1] for row in query("PRAGMA table_info(memories)")[0]}
     for column, kind in (("kind", "TEXT DEFAULT 'other'"), ("embedding", "TEXT"),
                          ("source_chat", "INTEGER"), ("created", "TEXT"),
-                         ("active", "INTEGER DEFAULT 1"), ("replaces", "INTEGER")):
+                         ("active", "INTEGER DEFAULT 1"), ("replaces", "INTEGER"),
+                         ("owner", "TEXT")):  # owner: the gateway user's id
         if column not in have:
             query(f"ALTER TABLE memories ADD COLUMN {column} {kind}")
-
-
-def api(path, body):
-    request = urllib.request.Request(OLLAMA + path, json.dumps(body).encode(),
-                                     {"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=300) as r:
-        return json.load(r)
 
 
 def embed(text, prefix):
     """Return a vector, or None if the embedding model is unavailable."""
     global embed_error
     try:
-        vector = api("/api/embed", {"model": EMBED_MODEL, "input": f"{prefix}: {text}",
-                                    "keep_alive": "30m"})["embeddings"][0]
+        vector = backend.embed(f"{prefix}: {text}")
         embed_error = ""
         return vector
     except Exception as e:
-        embed_error = f"Embedding failed (run: ollama pull {EMBED_MODEL}): {e}"
+        embed_error = f"Embedding failed (is nomic-embed-text pulled on the gateway machine?): {e}"
         print(embed_error)
         return None
 
@@ -87,30 +77,32 @@ def cosine(a, b):
     return sum(x * y for x, y in zip(a, b)) / norm if norm else 0.0
 
 
-def items():
-    rows, _ = query("SELECT id, kind, content FROM memories WHERE active=1 ORDER BY id")
+def items(owner):
+    rows, _ = query("SELECT id, kind, content FROM memories WHERE active=1 AND owner=?"
+                    " ORDER BY id", (owner,))
     return [{"id": i, "kind": k, "content": c} for i, k, c in rows]
 
 
-def add(content, kind="other", source_chat=None, replaces=None):
+def add(owner, content, kind="other", source_chat=None, replaces=None):
     vector = embed(content, "search_document")
-    query("INSERT INTO memories(content, kind, embedding, source_chat, created, replaces)"
-          " VALUES(?,?,?,?,datetime('now'),?)",
-          (content, kind, json.dumps(vector) if vector else None, source_chat, replaces))
+    query("INSERT INTO memories(owner, content, kind, embedding, source_chat, created, replaces)"
+          " VALUES(?,?,?,?,?,datetime('now'),?)",
+          (owner, content, kind, json.dumps(vector) if vector else None, source_chat, replaces))
 
 
-def delete(memory_id):
+def delete(owner, memory_id):
     """User-requested delete: remove the memory and its older versions for good."""
     while memory_id is not None:
-        rows, _ = query("SELECT replaces FROM memories WHERE id=?", (memory_id,))
-        query("DELETE FROM memories WHERE id=?", (memory_id,))
+        rows, _ = query("SELECT replaces FROM memories WHERE id=? AND owner=?",
+                        (memory_id, owner))
+        query("DELETE FROM memories WHERE id=? AND owner=?", (memory_id, owner))
         memory_id = rows[0][0] if rows else None
 
 
-def retrieve(text):
+def retrieve(owner, text):
     """Core memories plus the others most similar to the text."""
     rows, _ = query("SELECT id, kind, content, embedding FROM memories"
-                    " WHERE active=1 ORDER BY id DESC")
+                    " WHERE active=1 AND owner=? ORDER BY id DESC", (owner,))
     if not rows:
         return []
     core = [r for r in rows if r[1] in CORE][:MAX_CORE]
@@ -131,34 +123,32 @@ def retrieve(text):
     return [{"id": r[0], "kind": r[1], "content": r[2]} for r in core + rest]
 
 
-def learn(message, model, chat_id):
-    """Ask the model what to change, apply it, and return a description of the changes."""
+def learn(owner, message, mode, chat_id):
+    """Ask the model what to change, apply it, and return a description of the changes.
+    The same mode as the chat is used, so the gateway does not have to swap models."""
     changes = []
     with lock:
         try:
             # Core memories too, so a changed preference updates instead of duplicating.
-            known = {m["id"]: m for m in retrieve(message)}
+            known = {m["id"]: m for m in retrieve(owner, message)}
             existing = "\n".join(f"{i}: {m['content']}" for i, m in known.items()) or "(none)"
-            reply = api("/api/chat", {
-                "model": model, "stream": False, "think": False, "format": SCHEMA,
-                "keep_alive": "30m", "options": {"num_ctx": NUM_CTX},
-                "messages": [{"role": "user", "content":
-                              PROMPT.format(existing=existing, message=message)}]})
-            for op in json.loads(reply["message"]["content"])["operations"]:
+            reply = backend.chat(mode, [{"role": "user", "content": PROMPT.format(
+                existing=existing, message=message)}], schema=SCHEMA)
+            for op in json.loads(reply)["operations"]:
                 action, old = op.get("action"), op.get("id")
                 content = (op.get("content") or "").strip()
                 kind = op.get("kind") if op.get("kind") in KINDS else "other"
                 if action == "add" and content:
-                    if content.lower() not in {m["content"].lower() for m in items()}:
-                        add(content, kind, chat_id)
+                    if content.lower() not in {m["content"].lower() for m in items(owner)}:
+                        add(owner, content, kind, chat_id)
                     else:
                         continue
                 elif action == "update" and old in known and content:
-                    query("UPDATE memories SET active=0 WHERE id=?", (old,))
-                    add(content, kind, chat_id, replaces=old)
+                    query("UPDATE memories SET active=0 WHERE id=? AND owner=?", (old, owner))
+                    add(owner, content, kind, chat_id, replaces=old)
                 elif action == "delete" and old in known:
                     content = known[old]["content"]
-                    delete(old)
+                    delete(owner, old)
                 else:
                     continue
                 changes.append(f"{ {'add': 'Saved', 'update': 'Updated', 'delete': 'Forgot'}[action]}: {content}")

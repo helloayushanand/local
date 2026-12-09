@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>API keys</title>
+<title>Users and keys</title>
 <style>
   :root { color-scheme: dark; --line: #ffffff18; --raised: #2f2f2f; --dim: #9b9b9b; --accent: #10a37f; }
-  body { margin: 0 auto; max-width: 980px; padding: 32px 20px; background: #212121; color: #ececec;
+  body { margin: 0 auto; max-width: 1040px; padding: 32px 20px; background: #212121; color: #ececec;
          font: 15px/1.6 "Segoe UI", system-ui, sans-serif; }
   form { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
   label { display: flex; flex-direction: column; font-size: 12px; color: var(--dim); gap: 4px; }
@@ -18,35 +18,55 @@
   .primary { background: var(--accent); border-color: var(--accent); }
   #created { margin: 18px 0; padding: 14px; border: 1px solid var(--accent); border-radius: 10px; }
   code { display: block; margin: 8px 0; overflow-wrap: anywhere; }
-  .table { overflow-x: auto; margin-top: 24px; }
+  .table { overflow-x: auto; margin-top: 16px; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--line); }
+  td button { margin-right: 6px; padding: 4px 10px; }
   .off { color: var(--dim); }
+  h2 { margin-top: 36px; }
+  .hint { color: var(--dim); font-size: 13px; margin: 4px 0 0; }
 </style>
 </head>
 <body>
 <button id="logout" style="float: right">Sign out</button>
+
+<h2 style="margin-top: 0">Users</h2>
+<p class="hint">Each person gets a user. Their chats and memory in the chat app belong to that user.
+  Disabling a user stops all of their keys at once.</p>
+<form id="user_form">
+  <label>Name<input id="user_name" required maxlength="60"></label>
+  <button class="primary">Add user</button>
+</form>
+<div class="table"><table>
+  <thead><tr><th>Name</th><th>State</th><th>Active keys</th><th>Tokens, last 24 h</th><th>Requests</th>
+    <th>Last used (UTC)</th><th></th></tr></thead>
+  <tbody id="user_rows"></tbody>
+</table></div>
+
 <h2>API keys</h2>
 <form id="form">
-  <label>Who is it for<input id="name" required maxlength="60"></label>
+  <label>User<select id="key_user" required></select></label>
+  <label>Label (device or script)<input id="label" required maxlength="60" placeholder="laptop"></label>
   <label>Valid for (days)<input id="days" type="number" value="30" min="1" max="365" required></label>
-  <label>Requests per minute<input id="per_minute" type="number" value="10" min="1" max="120" required></label>
+  <label>Requests per minute<input id="per_minute" type="number" value="30" min="1" max="120" required></label>
   <label>Tokens per day<input id="daily_tokens" type="number" value="50000" min="100" max="10000000" required></label>
   <button class="primary">Create key</button>
 </form>
+<p class="hint">The chat app makes several requests per message (memory and summaries), so 30 a minute is a
+  comfortable start.</p>
 <div id="created" hidden>
   Copy this key now. It cannot be shown again.
   <code id="key"></code>
   <button id="copy">Copy</button>
 </div>
 <div class="table"><table>
-  <thead><tr><th>Name</th><th>Key</th><th>State</th><th>Expires (UTC)</th><th>Per min</th>
+  <thead><tr><th>User</th><th>Label</th><th>Key</th><th>State</th><th>Expires (UTC)</th><th>Per min</th>
     <th>Tokens, last 24 h</th><th>Requests</th><th>Last used (UTC)</th><th></th></tr></thead>
   <tbody id="rows"></tbody>
 </table></div>
 
 <h2>Usage, last 14 days</h2>
-<label>Key<select id="filter"><option value="">All keys</option></select></label>
+<label>Show<select id="filter"><option value="">Everyone</option></select></label>
 <h4>By day (UTC)</h4><div class="table"><table id="days_table"></table></div>
 <h4>By model</h4><div class="table"><table id="models_table"></table></div>
 <h4>Recent requests (UTC)</h4><div class="table"><table id="recent_table"></table></div>
@@ -61,7 +81,18 @@ window.fetch = async (...args) => {
   return res;
 };
 
-$("logout").onclick = async () => { await fetch("/api/logout", { method: "POST" }); location.reload(); };
+const post = (url, body) => fetch(url, { method: "POST",
+  headers: { "Content-Type": "application/json" }, body: body && JSON.stringify(body) });
+
+async function failed(res, what) {
+  if (res.ok) return false;
+  let message = "";
+  try { message = (await res.json()).error || ""; } catch { /* not JSON */ }
+  alert(`Could not ${what}: ${message || res.status}`);
+  return true;
+}
+
+$("logout").onclick = async () => { await post("/api/logout"); location.reload(); };
 
 function fill(table, headings, rows) {
   table.replaceChildren();
@@ -75,57 +106,89 @@ function fill(table, headings, rows) {
   }
 }
 
+function button(text, onclick) {
+  const b = document.createElement("button");
+  b.textContent = text;
+  b.onclick = onclick;
+  return b;
+}
+
 async function loadUsage() {
-  const id = $("filter").value;
-  const data = await (await fetch("/api/usage" + (id ? "?key_id=" + id : ""))).json();
+  const [kind, id] = $("filter").value.split(":");
+  const query = id ? `?${kind}_id=${id}` : "";
+  const data = await (await fetch("/api/usage" + query)).json();
   const totals = r => [r.requests, r.prompt_tokens, r.output_tokens];
   const heads = ["Requests", "Input tokens", "Output tokens"];
   fill($("days_table"), ["Day", ...heads], data.days.map(r => [r.day, ...totals(r)]));
   fill($("models_table"), ["Model", ...heads], data.models.map(r => [r.model, ...totals(r)]));
-  fill($("recent_table"), ["Time", "Key", "Model", "Input tokens", "Output tokens"],
-    data.recent.map(r => [r.time, r.name, r.model, r.prompt_tokens, r.output_tokens]));
+  fill($("recent_table"), ["Time", "User", "Key", "Model", "Input tokens", "Output tokens"],
+    data.recent.map(r => [r.time, r.user, r.key, r.model, r.prompt_tokens, r.output_tokens]));
 }
 
 async function load() {
-  const keys = await (await fetch("/api/keys")).json();
-  const selected = $("filter").value;
-  $("filter").replaceChildren(new Option("All keys", ""),
-    ...keys.map(k => new Option(`${k.name} (…${k.hint})`, k.id)));
+  const [users, keys] = await Promise.all([
+    fetch("/api/users").then(r => r.json()), fetch("/api/keys").then(r => r.json())]);
+
+  const picked = $("key_user").value, selected = $("filter").value;
+  $("key_user").replaceChildren(...users.filter(u => !u.disabled).map(u => new Option(u.name, u.id)));
+  if (picked) $("key_user").value = picked;
+  $("filter").replaceChildren(new Option("Everyone", ""),
+    ...users.map(u => new Option("User: " + u.name, "user:" + u.id)),
+    ...keys.map(k => new Option(`Key: ${k.user} / ${k.label} (…${k.hint})`, "key:" + k.id)));
   $("filter").value = selected;
   loadUsage();
+
+  $("user_rows").replaceChildren(...users.map(u => {
+    const row = document.createElement("tr");
+    if (u.disabled) row.className = "off";
+    for (const value of [u.name, u.disabled ? "disabled" : "active", u.active_keys,
+        u.tokens_today, u.requests, u.last_used || "never"]) row.insertCell().textContent = value;
+    row.insertCell().append(u.disabled
+      ? button("Enable", async () => { await post(`/api/users/${u.id}/enable`); load(); })
+      : button("Disable", async () => {
+          if (!confirm(`Disable ${u.name}? All of their keys stop working until you enable them again.`)) return;
+          await post(`/api/users/${u.id}/disable`);
+          load();
+        }));
+    return row;
+  }));
+
   $("rows").replaceChildren(...keys.map(k => {
     const row = document.createElement("tr");
     if (k.state !== "active") row.className = "off";
-    for (const value of [k.name, "…" + k.hint, k.state, k.expires, k.per_minute,
+    for (const value of [k.user, k.label, "…" + k.hint, k.state, k.expires, k.per_minute,
         k.tokens_today + " / " + k.daily_tokens, k.requests, k.last_used || "never"]) {
       row.insertCell().textContent = value;
     }
-    const cell = row.insertCell();
     if (k.state === "active") {
-      const button = document.createElement("button");
-      button.textContent = "Revoke";
-      button.onclick = async () => {
-        if (!confirm("Revoke the key for " + k.name + "? This cannot be undone.")) return;
-        await fetch(`/api/keys/${k.id}/revoke`, { method: "POST" });
+      row.insertCell().append(button("Revoke", async () => {
+        if (!confirm(`Revoke the key "${k.label}" for ${k.user}? This cannot be undone.`)) return;
+        await post(`/api/keys/${k.id}/revoke`);
         load();
-      };
-      cell.append(button);
+      }));
     }
     return row;
   }));
 }
 
+$("user_form").onsubmit = async e => {
+  e.preventDefault();
+  if (await failed(await post("/api/users", { name: $("user_name").value.trim() }), "add the user")) return;
+  $("user_name").value = "";
+  load();
+};
+
 $("form").onsubmit = async e => {
   e.preventDefault();
-  const body = { name: $("name").value.trim() };
+  if (!$("key_user").value) return alert("Add a user first.");
+  const body = { user_id: Number($("key_user").value), label: $("label").value.trim() };
   for (const id of ["days", "per_minute", "daily_tokens"]) body[id] = Number($(id).value);
-  const res = await fetch("/api/keys", { method: "POST",
-    headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  if (!res.ok) return alert("Could not create the key: " + await res.text());
+  const res = await post("/api/keys", body);
+  if (await failed(res, "create the key")) return;
   $("key").textContent = (await res.json()).key;
   $("copy").textContent = "Copy";
   $("created").hidden = false;
-  $("name").value = "";
+  $("label").value = "";
   load();
 };
 

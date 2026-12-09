@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Local LLM Chat</title>
+<title>LLM Chat</title>
 <style>
   :root { color-scheme: dark; --bg: #212121; --side: #171717; --raised: #2f2f2f; --hover: #2a2a2a;
           --line: #ffffff18; --text: #ececec; --dim: #9b9b9b; --accent: #10a37f; --warn: #e5a54b; }
@@ -40,7 +40,10 @@
   header label { color: var(--dim); display: flex; align-items: center; gap: 6px; }
   input[type=checkbox] { accent-color: var(--accent); }
   #status { color: var(--warn); }
-  #usage { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--dim); font-size: 12px; }
+  #usage { display: flex; align-items: center; gap: 8px; color: var(--dim); font-size: 12px; }
+  #account { margin-left: auto; display: flex; align-items: center; gap: 4px; color: var(--dim); font-size: 13px; }
+  #who { color: var(--text); margin-right: 6px; }
+  #account button { border: 1px solid var(--line); font-size: 13px; padding: 4px 10px; }
   #bar { width: 90px; height: 5px; border-radius: 3px; background: var(--raised); overflow: hidden; }
   #fill { height: 100%; background: var(--accent); }
 
@@ -77,6 +80,18 @@
   table { border-collapse: collapse; font-size: 14px; }
   th, td { border: 1px solid var(--line); padding: 7px 12px; text-align: left; vertical-align: top; }
   th { background: var(--raised); }
+  dialog { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 16px;
+           padding: 22px 24px; width: min(600px, 92vw); max-height: 88vh; }
+  dialog::backdrop { background: #000a; }
+  dialog h3 { margin: 0 0 6px; }
+  dialog .hint { margin: 0 0 14px; color: var(--dim); font-size: 13px; }
+  dialog label { display: flex; flex-direction: column; gap: 4px; margin-bottom: 12px; font-size: 13px; color: var(--dim); }
+  dialog label.check { flex-direction: row; align-items: center; gap: 8px; }
+  dialog input:not([type=checkbox]) { background: var(--raised); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; color: var(--text); }
+  dialog .primary { background: var(--accent); color: #fff; padding: 8px 18px; }
+  dialog .code { margin: 0 0 12px; }
+  #conn_error { min-height: 22px; color: var(--warn); font-size: 13px; }
+  .code h5 { margin: 0; font-weight: 400; }
   @media (max-width: 700px) { aside { display: none; } }
 </style>
 </head>
@@ -84,25 +99,47 @@
 <aside>
   <button id="new">＋ New chat</button>
   <h4>Chats</h4><div id="chats"></div>
-  <h4>Memory (all chats)</h4>
+  <h4>Memory (your account)</h4>
   <div id="memories"></div>
   <form id="memform"><input id="meminput" placeholder="Remember that…" aria-label="New memory"><button>Add</button></form>
 </aside>
 <main>
   <header>
-    <select id="model" aria-label="Model"></select>
+    <select id="model" aria-label="Mode" title="Mode"></select>
     <label><input type="checkbox" id="think"> Thinking</label>
     <span id="status"></span>
     <span id="usage" hidden>Context <span id="bar"><div id="fill"></div></span><span id="tokens"></span></span>
+    <span id="account" hidden>
+      <span id="who"></span>
+      <button id="code_btn" type="button">Use from code</button>
+      <button id="disconnect" type="button">Disconnect</button>
+    </span>
   </header>
   <div id="log"></div>
   <div id="activity" role="status"></div>
   <form id="form">
-    <textarea id="input" rows="1" placeholder="Message your local model" aria-label="Message"></textarea>
+    <textarea id="input" rows="1" placeholder="Message the model" aria-label="Message"></textarea>
     <button id="send" aria-label="Send" title="Send (Enter)">↑</button>
     <button id="stop" type="button" aria-label="Stop" title="Stop" hidden>■</button>
   </form>
 </main>
+<dialog id="connect">
+  <form id="conn_form">
+    <h3>Connect to a model server</h3>
+    <p class="hint">Paste the address and API key you were given. Your chats and memory stay on this computer.</p>
+    <label>Gateway address<input id="conn_url" required placeholder="https://name.ts.net" autocomplete="off"></label>
+    <label>API key<input id="conn_key" type="password" required placeholder="llm-…" autocomplete="off"></label>
+    <label class="check"><input type="checkbox" id="conn_remember"> Remember on this computer (saves the key in data/connection.json)</label>
+    <div id="conn_error" role="alert"></div>
+    <button class="primary">Connect</button>
+  </form>
+</dialog>
+<dialog id="code">
+  <h3>Use it from code</h3>
+  <p class="hint">The same address and key work in scripts. Replace YOUR_API_KEY with your key.</p>
+  <div id="snippets"></div>
+  <button id="code_close" type="button">Close</button>
+</dialog>
 <script>
 const $ = id => document.getElementById(id);
 let chatId = null, controller = null;
@@ -216,23 +253,87 @@ function showUsage(c) {
   $("tokens").textContent = (c.estimated ? "~" : "") + c.used.toLocaleString() + " / " + c.limit.toLocaleString();
 }
 
-async function loadModels() {
-  const data = await (await fetch("/api/models")).json();
-  if (data.error) return $("status").textContent = data.error;
-  const models = data.filter(n => !n.includes("embed"));  // embedding models can't chat
-  $("model").replaceChildren(...models.map(n => new Option(n)));
-  const saved = localStorage.getItem("model");
-  const preferred = models.includes(saved) ? saved : models.find(n => n === "qwen3.5:9b");
-  if (preferred) $("model").value = preferred;
-  if (!models.length) $("status").textContent = "No models pulled yet";
+// Every call to this app's server goes through here, so a lost connection shows the connect box.
+async function api(path, options) {
+  const res = await fetch(path, options);
+  if (res.status === 401) { showConnect(); throw new Error("Not connected"); }
+  return res;
 }
+
+function showConnect(message = "") {
+  $("conn_error").textContent = message;
+  $("account").hidden = true;
+  if (!$("connect").open) $("connect").showModal();
+}
+
+function setModes(modes) {
+  const names = modes.map(m => m.id);
+  $("model").replaceChildren(...names.map(n => new Option(n)));
+  const saved = localStorage.getItem("model");
+  $("model").value = names.includes(saved) ? saved : names.includes("general") ? "general" : names[0] ?? "";
+  $("status").textContent = names.length ? "" : "The gateway has no modes set up";
+}
+
+function start(info) {
+  $("who").textContent = info.user;
+  $("account").hidden = false;
+  setModes(info.modes);
+  newChat();
+  loadChats();
+  loadMemories();
+}
+
+async function boot() {
+  $("conn_url").value = localStorage.getItem("gateway_url") || "";
+  const info = await (await fetch("/api/connection")).json();
+  if (info.connected) start(info); else showConnect();
+}
+
+$("connect").addEventListener("cancel", e => e.preventDefault());  // Escape must not skip signing in
+
+$("conn_form").onsubmit = async e => {
+  e.preventDefault();
+  $("conn_error").textContent = "Connecting…";
+  const res = await fetch("/api/connect", { method: "POST", body: JSON.stringify({
+    url: $("conn_url").value, key: $("conn_key").value, remember: $("conn_remember").checked }) });
+  const data = await res.json();
+  if (!res.ok) return $("conn_error").textContent = data.error;
+  localStorage.setItem("gateway_url", $("conn_url").value.trim());
+  $("conn_key").value = "";
+  $("connect").close();
+  start(data);
+};
+
+$("disconnect").onclick = async () => {
+  if (controller) return;
+  await fetch("/api/disconnect", { method: "POST" });
+  $("chats").replaceChildren();
+  $("memories").replaceChildren();
+  newChat();
+  showConnect();
+};
+
+$("code_btn").onclick = async () => {
+  const items = await (await api("/api/snippets")).json();
+  $("snippets").replaceChildren(...items.map(s => {
+    const block = el("div", "code"), head = el("header", "");
+    const copy = el("button", "", "Copy");
+    copy.type = "button";
+    copy.onclick = async () => { await navigator.clipboard.writeText(s.code); copy.textContent = "Copied"; };
+    head.append(el("span", "", s.title), copy);
+    block.append(head, el("pre", "", s.code));
+    return block;
+  }));
+  $("code").showModal();
+};
+$("code_close").onclick = () => $("code").close();
 
 function highlight() {
   for (const row of $("chats").children) row.classList.toggle("active", Number(row.dataset.id) === chatId);
 }
 
 async function loadChats() {
-  const chats = await (await fetch("/api/chats")).json();
+  const chats = await (await api("/api/chats")).json();
   $("chats").replaceChildren(...chats.map(c => {
     const row = el("div", "row");
     row.dataset.id = c.id;
@@ -242,7 +343,7 @@ async function loadChats() {
     del.title = "Delete chat";
     del.onclick = async () => {
       if (controller || !confirm("Delete this chat?")) return;
-      await fetch("/api/chats/" + c.id, { method: "DELETE" });
+      await api("/api/chats/" + c.id, { method: "DELETE" });
       if (chatId === c.id) newChat();
       loadChats();
     };
@@ -253,7 +354,7 @@ async function loadChats() {
 }
 
 async function loadMemories() {
-  const memories = await (await fetch("/api/memories")).json();
+  const memories = await (await api("/api/memories")).json();
   $("memories").replaceChildren(...memories.map(m => {
     const row = el("div", "row");
     const text = el("span", "", m.content);
@@ -261,7 +362,7 @@ async function loadMemories() {
     const del = el("button", "del", "×");
     del.title = "Forget";
     del.onclick = async () => {
-      await fetch("/api/memories/" + m.id, { method: "DELETE" });
+      await api("/api/memories/" + m.id, { method: "DELETE" });
       loadMemories();
     };
     row.append(text, del);
@@ -273,7 +374,7 @@ $("memform").onsubmit = async e => {
   e.preventDefault();
   const content = $("meminput").value.trim();
   if (!content) return;
-  await fetch("/api/memories", { method: "POST", body: JSON.stringify({ content }) });
+  await api("/api/memories", { method: "POST", body: JSON.stringify({ content }) });
   $("meminput").value = "";
   loadMemories();
 };
@@ -292,7 +393,7 @@ async function openChat(id) {
   if (controller) return;
   chatId = id;
   highlight();
-  const chat = await (await fetch("/api/chats/" + id)).json();
+  const chat = await (await api("/api/chats/" + id)).json();
   $("log").replaceChildren();
   $("activity").textContent = "";
   chat.messages.forEach(m => {
@@ -316,8 +417,8 @@ $("form").onsubmit = async e => {
   $("send").hidden = true; $("stop").hidden = false;
   $("log").scrollTop = $("log").scrollHeight;
   try {
-    const res = await fetch("/api/chat", { method: "POST", signal: controller.signal,
-      body: JSON.stringify({ chat_id: chatId, model, message, think: $("think").checked }) });
+    const res = await api("/api/chat", { method: "POST", signal: controller.signal,
+      body: JSON.stringify({ chat_id: chatId, mode: model, message, think: $("think").checked }) });
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = "";
     for (;;) {
@@ -366,7 +467,7 @@ $("model").onchange = () => localStorage.setItem("model", $("model").value);
 $("input").onkeydown = e => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("form").requestSubmit(); }
 };
-loadModels(); loadChats(); loadMemories();
+boot();
 </script>
 </body>
 </html>

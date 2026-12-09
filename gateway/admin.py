@@ -1,4 +1,4 @@
-"""Key portal. Local use only: never tunnel or expose this port.
+"""User and key portal. Local use only: never tunnel or expose this port.
 
 Run from the repo root:
     uvicorn gateway.admin:app --host 127.0.0.1 --port 8002
@@ -46,8 +46,13 @@ keys.init()
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, telemetry={"logs": False})
 
 
-class NewKey(BaseModel):
+class NewUser(BaseModel):
     name: str = Field(min_length=1, max_length=60)
+
+
+class NewKey(BaseModel):
+    user_id: int
+    label: str = Field(min_length=1, max_length=60)
     days: int = Field(ge=1, le=365)
     per_minute: int = Field(ge=1, le=120)
     daily_tokens: int = Field(ge=100, le=10_000_000)
@@ -105,19 +110,46 @@ def logout(request: Request):
     return response
 
 
+@app.get("/api/users")
+def list_users():
+    return keys.users()
+
+
+@app.post("/api/users")
+def create_user(new: NewUser):
+    name = new.name.strip()
+    if not name:
+        return JSONResponse({"error": "Name is required"}, status_code=400)
+    if keys.find_user(name) is not None:
+        return JSONResponse({"error": f"There is already a user called {name}"}, status_code=409)
+    return {"id": keys.create_user(name)}
+
+
+@app.post("/api/users/{user_id}/{action}")
+def set_user_state(user_id: int, action: str):
+    if action not in ("disable", "enable") or not keys.get_user(user_id):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    keys.set_disabled(user_id, action == "disable")
+    return {"ok": True}
+
+
 @app.get("/api/keys")
 def list_keys():
     return keys.listing()
 
 
 @app.get("/api/usage")
-def usage(key_id: int | None = None):
-    return keys.report(key_id)
+def usage(key_id: int | None = None, user_id: int | None = None):
+    return keys.report(key_id, user_id=user_id)
 
 
 @app.post("/api/keys")
 def create_key(new: NewKey):
-    return {"key": keys.create(new.name, new.days, new.per_minute, new.daily_tokens)}
+    user = keys.get_user(new.user_id)
+    if not user or user["disabled"]:
+        return JSONResponse({"error": "Pick an active user"}, status_code=400)
+    return {"key": keys.create(new.user_id, new.label.strip(), new.days, new.per_minute,
+                               new.daily_tokens)}
 
 
 @app.post("/api/keys/{key_id}/revoke")

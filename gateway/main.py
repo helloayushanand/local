@@ -30,6 +30,11 @@ MAX_BODY_BYTES = 200_000
 MAX_OUTPUT_TOKENS = 2048
 MAX_SECONDS = 300
 MAX_PENDING = 4  # one generating, the rest waiting
+MAX_PER_KEY = 2  # so one key cannot fill the whole queue
+MAX_BAD_KEYS = 10  # failed key attempts allowed per address per minute
+EMBED_MODEL = "nomic-embed-text"  # served to callers as "embed"
+MAX_EMBED_INPUTS = 16
+MAX_EMBED_CHARS = 8000
 
 OPTION_FIELDS = ("temperature", "top_p", "top_k", "min_p", "repeat_penalty",
                  "presence_penalty", "frequency_penalty", "seed")
@@ -45,6 +50,8 @@ client = httpx.AsyncClient(base_url=OLLAMA, timeout=httpx.Timeout(MAX_SECONDS, c
 bearer = HTTPBearer(auto_error=False)
 gpu = asyncio.Lock()
 pending = 0
+inflight = {}  # key id -> requests waiting or running
+bad_keys = {}  # address -> times of recent failed key checks
 
 
 class Message(BaseModel):
@@ -115,10 +122,32 @@ async def upstream_error(_: Request, exc: httpx.HTTPError):
     return error_response(502, f"Model server error: {type(exc).__name__}")
 
 
-async def auth(creds: HTTPAuthorizationCredentials | None = Depends(bearer)):
-    if not creds:
-        raise HTTPException(401, "Missing API key")
-    return keys.check(creds.credentials)
+def caller_address(request: Request):
+    """Behind a tunnel every request comes from localhost; the tunnel adds the real
+    address at the end of X-Forwarded-For (earlier entries can be faked by the caller)."""
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded and request.client and request.client.host in ("127.0.0.1", "::1"):
+        return forwarded.split(",")[-1].strip()
+    return request.client.host if request.client else "unknown"
+
+
+async def auth(request: Request, creds: HTTPAuthorizationCredentials | None = Depends(bearer)):
+    address = caller_address(request)
+    now = time.monotonic()
+    recent = [t for t in bad_keys.get(address, []) if now - t < 60]
+    if len(recent) >= MAX_BAD_KEYS:
+        bad_keys[address] = recent
+        raise HTTPException(429, "Too many failed attempts, wait a minute")
+    try:
+        if not creds:
+            raise HTTPException(401, "Missing API key")
+        return keys.check(creds.credentials)
+    except (HTTPException, keys.Denied):
+        bad_keys[address] = recent + [now]
+        if len(bad_keys) > 1000:  # forget quiet addresses
+            for a in [a for a, ts in bad_keys.items() if now - ts[-1] > 60]:
+                del bad_keys[a]
+        raise
 
 
 def load_modes():
@@ -198,17 +227,23 @@ def message_of(message):
 
 
 @asynccontextmanager
-async def turn():
-    """One generation at a time, with a short queue."""
+async def turn(key_id):
+    """One generation at a time, with a short queue and a share per key."""
     global pending
     if pending >= MAX_PENDING:
         raise keys.Denied(429, "Server is busy, try again shortly")
+    if inflight.get(key_id, 0) >= MAX_PER_KEY:
+        raise keys.Denied(429, f"Only {MAX_PER_KEY} simultaneous requests per key")
     pending += 1
+    inflight[key_id] = inflight.get(key_id, 0) + 1
     try:
         async with gpu:
             yield
     finally:
         pending -= 1
+        inflight[key_id] -= 1
+        if not inflight[key_id]:
+            del inflight[key_id]
 
 
 async def prepare(body):
@@ -218,7 +253,7 @@ async def prepare(body):
             body["think"] = "thinking" in show.json().get("capabilities", [])
 
 
-async def stream_events(body, base, include_usage, usage_id):
+async def stream_events(body, base, include_usage, usage_id, key_id):
     def event(choices, **extra):
         data = {**base, "object": "chat.completion.chunk", "choices": choices, **extra}
         return f"data: {json.dumps(data)}\n\n"
@@ -231,7 +266,7 @@ async def stream_events(body, base, include_usage, usage_id):
 
     chunks, final = 0, None
     try:
-        async with turn():
+        async with turn(key_id):
             await prepare(body)
             deadline = time.monotonic() + MAX_SECONDS
             # Leaving this block closes the connection, which stops generation.
@@ -278,10 +313,10 @@ async def chat(req: ChatRequest, key=Depends(auth)):
             "model": req.model}
     if req.stream:
         include_usage = bool((req.stream_options or {}).get("include_usage"))
-        return StreamingResponse(stream_events(body, base, include_usage, usage_id),
+        return StreamingResponse(stream_events(body, base, include_usage, usage_id, key["id"]),
                                  media_type="text/event-stream")
 
-    async with turn():
+    async with turn(key["id"]):
         await prepare(body)
         upstream = await client.post("/api/chat", json=body)
     if upstream.is_error:
@@ -294,10 +329,55 @@ async def chat(req: ChatRequest, key=Depends(auth)):
             "choices": [{"index": 0, "message": message, "finish_reason": finish_of(part)}]}
 
 
+class EmbedRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model: str = "embed"
+    input: str | list[str]
+    encoding_format: Literal["float"] | None = None
+    user: str | None = None
+
+
+@app.post("/v1/embeddings")
+async def embeddings(req: EmbedRequest, key=Depends(auth)):
+    if req.model != "embed":
+        raise HTTPException(404, "Unknown model. Use: embed")
+    texts = [req.input] if isinstance(req.input, str) else req.input
+    if not texts or len(texts) > MAX_EMBED_INPUTS or not all(
+            t.strip() and len(t) <= MAX_EMBED_CHARS for t in texts):
+        raise HTTPException(400, f"Send 1 to {MAX_EMBED_INPUTS} non-empty texts of at most "
+                                 f"{MAX_EMBED_CHARS} characters")
+    usage_id = keys.start_request(key, "embed")
+    tokens = 0
+    try:
+        async with turn(key["id"]):
+            upstream = await client.post("/api/embed", json={
+                "model": EMBED_MODEL, "input": texts, "keep_alive": "30m"})
+        if upstream.is_error:
+            return error_response(502, "The embedding model is not available")
+        part = upstream.json()
+        tokens = part.get("prompt_eval_count", 0)
+        return {"object": "list", "model": "embed",
+                "data": [{"object": "embedding", "index": i, "embedding": v}
+                         for i, v in enumerate(part["embeddings"])],
+                "usage": {"prompt_tokens": tokens, "total_tokens": tokens}}
+    finally:
+        keys.finish_request(usage_id, tokens, 0)
+
+
 @app.get("/v1/models", dependencies=[Depends(auth)])
 async def models():
-    return {"object": "list",
-            "data": [{"id": n, "object": "model", "owned_by": "local"} for n in load_modes()]}
+    data = [{"id": name, "object": "model", "owned_by": "local", "type": "chat",
+             "context_length": mode.get("options", {}).get("num_ctx", 4096)}
+            for name, mode in load_modes().items()]
+    data.append({"id": "embed", "object": "model", "owned_by": "local", "type": "embedding"})
+    return {"object": "list", "data": data}
+
+
+@app.get("/v1/me")
+async def me(key=Depends(auth)):
+    """Who the key belongs to, and its limits. Chat clients use this to keep users apart."""
+    return {"user": {"id": key["uid"], "name": key["user"]}, "key": keys.status(key)}
 
 
 @app.get("/health")

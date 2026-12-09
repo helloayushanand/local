@@ -1,9 +1,9 @@
 """Context management: keep a chat inside the window with a rolling summary."""
-import memory
+import backend
 
 COMPACT_AT = 0.7  # summarise when this share of the window is used
 KEEP_RECENT = 4  # newest messages always sent word for word
-BATCH_CHARS = 16000  # about 4k tokens, so the summary call itself fits
+SUMMARY_TOKENS = 700
 PROMPT = """Update the running summary of a conversation so it can be continued later.
 Keep goals, decisions, facts, names, numbers, important code details and open questions.
 Be concise: under 400 words. Reply with the summary only.
@@ -56,27 +56,27 @@ def estimate(messages):
     return sum(len(m["content"]) for m in messages) // 4
 
 
-def needs_compaction(chat_id, used):
-    return used > COMPACT_AT * memory.NUM_CTX and len(unsummarised(chat_id)) > KEEP_RECENT
+def needs_compaction(chat_id, used, limit):
+    return used > COMPACT_AT * limit and len(unsummarised(chat_id)) > KEEP_RECENT
 
 
-def compact(chat_id, model):
-    """Fold all but the newest messages into the summary. Originals stay in the database."""
+def compact(chat_id, mode, limit):
+    """Fold all but the newest messages into the summary. Originals stay in the database.
+    Each batch is sized so the prompt, the old summary and the new one fit the window."""
+    batch_chars = max(2000, (limit - 1500) * 4 // 2)
     old = unsummarised(chat_id)[:-KEEP_RECENT]
     summary = summary_of(chat_id)[0]
     count = len(old)
     while old:
         batch, size = [], 0
-        while old and (not batch or size + len(old[0][2]) <= BATCH_CHARS):
+        while old and (not batch or size + len(old[0][2]) <= batch_chars):
             message_id, role, content = old.pop(0)
-            batch.append(f"{role}: {content[:BATCH_CHARS]}")
+            batch.append(f"{role}: {content[:batch_chars]}")
             size += len(content)
-        reply = memory.api("/api/chat", {
-            "model": model, "stream": False, "think": False, "keep_alive": "30m",
-            "options": {"num_ctx": memory.NUM_CTX, "num_predict": 700},
-            "messages": [{"role": "user", "content": PROMPT.format(
-                summary=summary or "(none)", messages="\n\n".join(batch))}]})
-        summary = reply["message"]["content"].strip()
+        reply = backend.chat(mode, [{"role": "user", "content": PROMPT.format(
+            summary=summary or "(none)", messages="\n\n".join(batch))}],
+            max_tokens=SUMMARY_TOKENS)
+        summary = reply.strip()
         if not summary:
             raise ValueError("the model returned an empty summary")
         # Saved per batch, so a later failure keeps the progress made.

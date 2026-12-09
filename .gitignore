@@ -10,6 +10,7 @@ __pycache__/
 # Private data: chats and memories
 data/*.db
 data/*.db-*
+data/connection.json
 
 # Personal notes
 CLAUDE.md
