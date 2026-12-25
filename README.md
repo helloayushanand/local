@@ -1,10 +1,11 @@
 # Local LLM workspace
 
-Run open models on your own computer with [Ollama](https://ollama.com), and let other people use them. This repo has three parts:
+Run open models on your own computer with [Ollama](https://ollama.com), and let other people use them. This repo has four parts:
 
 - **Gateway** (`gateway/`): an OpenAI-compatible API in front of Ollama, with users, API keys, limits and usage tracking.
 - **Portal** (`gateway/admin.py`): a local web page where the host adds users and creates their keys.
-- **Chat app** (`app/`): a chat interface that connects to a gateway with an address and an API key. It keeps chats and memory per user, on the user's own computer.
+- **Chat app** (`app/`): a chat interface that connects to a gateway with an address and an API key. It keeps chats and memory per user, on the user's own computer. In its own window it is called [Ember](#ember-desktop-app-and-file-tools).
+- **Harness** (`harness/`): the tools that let a model find, read and create files, used by the chat app's `agent` mode and by a small terminal agent.
 
 Built and tried on Windows 11 with an RTX 5050 Laptop GPU (8 GB VRAM) and 16 GB RAM. The commands below are PowerShell, run from the repository root.
 
@@ -28,6 +29,7 @@ The host runs Ollama, the gateway and the portal. Everyone else, including the h
 | You are... | Read |
 |---|---|
 | Someone who was **given an address and an API key** | [Using the chat app](#using-the-chat-app), then [Using the API from code](#using-the-api-from-code) |
+| Wanting a **desktop window**, or a model that can **work with files** | [Ember: desktop app and file tools](#ember-desktop-app-and-file-tools) |
 | The **host** who wants to share models | [Hosting the gateway](#hosting-the-gateway), then [Sharing it over the internet](#sharing-it-over-the-internet) |
 | Looking for exact endpoints, limits and error codes | [API reference](#api-reference) |
 | Something is not working | [Troubleshooting](#troubleshooting) |
@@ -40,6 +42,10 @@ The host runs Ollama, the gateway and the portal. Everyone else, including the h
 | `app/backend.py` | The chat app's only connection to the gateway (chat, embeddings, who-am-I) |
 | `app/memory.py` | Long-term memory, per user |
 | `app/context.py` | Summarises long chats so they fit the model's context window |
+| `app/desktop.py`, `app/icon.py`, `install.cmd` | Ember: the chat app in its own window, its icon, and the desktop shortcut |
+| `harness/tools.py`, `harness/documents.py` | The file tools, and Word and PDF reading and writing |
+| `harness/agent.py` | A terminal agent that uses the same tools, small enough to read and learn from |
+| `documents/` | Uploaded and created documents. Git ignores it |
 | `app/benchmark.py` | Measures load time, tokens/sec and GPU use. Talks to Ollama directly, so it needs Ollama on the same computer |
 | `gateway/main.py` | The gateway (FastAPI), port 8001 |
 | `gateway/keys.py` | Users, keys and usage, stored in SQLite |
@@ -57,7 +63,7 @@ For people who were given a gateway address and an API key.
 
 ### What you need
 
-- Python 3.9 or newer. Nothing else: the chat app uses only the standard library, so there is nothing to install.
+- Python 3.9 or newer. For plain chat in a browser there is nothing to install. The desktop window and Word or PDF files need a few packages: see [Ember](#ember-desktop-app-and-file-tools).
 - The **gateway address** and your **API key** (it starts with `llm-`). The host gives you both.
 
 ### Start it
@@ -113,6 +119,69 @@ Every mode has a context window (`num_ctx` in `gateway/modes.json`). When a chat
 | `data/connection.json` | Address and key, only if you ticked "Remember" |
 
 To start over, stop the app and delete the file. To back up, copy `data/chats.db`.
+
+---
+
+## Ember: desktop app and file tools
+
+Ember is the chat app in its own window. It has been set up and tried on Windows only.
+
+### Set it up
+
+With [uv](https://docs.astral.sh/uv/) installed, run this once from the repository root:
+
+```powershell
+uv venv --python 3.12
+uv pip install pywebview -r harness\requirements.txt
+```
+
+If you host the gateway, you already have `.venv`, so skip the first line. Then double-click `install.cmd` to put an **Ember** icon on your desktop.
+
+On the host's computer, where `ollama\ollama.exe` is inside this folder, opening Ember also starts Ollama and the gateway if they are not running. A gateway that Ember started stops when you close the window, so start it by hand if other people need it. On every other computer Ember starts neither, and connects to the address you enter.
+
+If Ember does not open, look in `data\desktop.log`.
+
+### Working with files
+
+Choose the **`agent`** mode. It is the only mode that can use files, and the host's gateway must offer it. The model can then:
+
+| Ask it to... | Tool it uses |
+|---|---|
+| Show what is in a folder | `list_files` |
+| Find where something is mentioned | `search_files` |
+| Read a file, long ones in parts | `read_file` |
+| Summarise a whole file | `summarize_file` |
+| Create a `.docx`, `.pdf`, `.md` or `.txt` file | `create_document` |
+
+Each tool call is shown above the answer; click it to see what the model was given.
+
+- **Upload:** the 📎 button takes `.docx`, `.pdf`, `.txt`, `.md` and `.csv` files up to 20 MB, saves them in `documents\` and switches to `agent` mode.
+- **Preview:** a created document opens in a side panel. **Open file** opens it in Word or your PDF viewer.
+- **Saved files:** nothing is ever overwritten; a second `report.docx` becomes `report-2.docx`. Deleting a chat does not delete its files.
+
+### What the model can see
+
+The tools can read files anywhere in this repository folder, except `data/`, `.env`, `.git`, `.venv`, `models/`, `ollama/`, `node_modules/` and `__pycache__/`. They cannot read outside it. Whatever the model reads is sent to the gateway, so **the host can see it**. The only thing the model can write is a new file in `documents/`.
+
+### Limits
+
+- Scanned PDFs and images cannot be read, and neither can old `.doc` files.
+- Created documents have headings, lists and paragraphs, but no tables, images or styling. A reply is at most 2048 tokens, so they are short.
+- Created PDFs may not show Hindi and other non-Latin scripts.
+- Tool results are not saved with the chat, so a follow-up question may read the file again.
+- Summarising a long file makes up to 13 requests, which count against your key's per-minute limit. Very long files are only partly summarised, and the summary says so.
+- Search matches words, not meaning.
+
+### Terminal agent
+
+The same tools work in a terminal (document tools need the packages above):
+
+```powershell
+$env:LLM_API_KEY = "llm-your-key"
+python harness\agent.py
+```
+
+It connects to `http://127.0.0.1:8001`; set `$env:LLM_URL` for another address.
 
 ---
 
@@ -314,7 +383,7 @@ python gateway\try_it.py coding
 
 This streams a reply from the `coding` mode. Then try the chat app (see [Using the chat app](#using-the-chat-app)) with address `http://127.0.0.1:8001`.
 
-`LLM_API_KEY` is only read by `try_it.py`. The gateway itself checks keys against its database, so a key you make up will be rejected.
+`LLM_API_KEY` is read by the client scripts (`try_it.py`, `remote_chat.py`, `harness/agent.py`). The gateway itself checks keys against its database, so a key you make up will be rejected.
 
 ### Choosing the modes
 
@@ -344,6 +413,7 @@ Current modes (starting values, not yet tuned):
 | Mode | Model | Context | Notes |
 |---|---|---|---|
 | `general` | `qwen3.5:9b` | 4096 | |
+| `agent` | `qwen3.5:9b` | 8192 | Low temperature. Ember gives the model file tools in this mode |
 | `coding` | `qwen2.5-coder:7b` | 8192 | Low temperature, coding prompt |
 | `reasoning` | `deepseek-r1:8b` | 4096 | Thinking on |
 | `fast` | `qwen3.5:4b` | 4096 | Quickest |
@@ -410,16 +480,17 @@ There are no web pages and no automatic documentation pages on the gateway.
 | Field | Notes |
 |---|---|
 | `model` | Required. A mode name |
-| `messages` | Required. Roles `system`, `developer`, `user`, `assistant`. Text only: images and other content types are refused |
+| `messages` | Required. Roles `system`, `developer`, `user`, `assistant`, `tool`. Text only: images and other content types are refused |
 | `stream`, `stream_options` | `stream: true` sends server-sent events. `stream_options.include_usage` adds a final usage chunk |
 | `temperature`, `top_p`, `top_k`, `min_p`, `repeat_penalty`, `presence_penalty`, `frequency_penalty`, `seed` | Override the mode's options |
 | `max_tokens`, `max_completion_tokens` | Capped at 2048 whatever you ask for |
 | `stop` | A string or a list of strings |
 | `think`, `reasoning_effort` | `think` is true or false. `reasoning_effort` is `none`, `low`, `medium` or `high`; `none` turns thinking off. Models that cannot think ignore it |
 | `response_format` | `{"type": "text"}`, `{"type": "json_object"}` or `{"type": "json_schema", "json_schema": {"schema": {...}}}` |
+| `tools` | OpenAI-style function definitions. The reply may contain `tool_calls`; answer each with a `tool` message. The model must support tools |
 | `user` | Accepted and ignored |
 
-Unknown fields are rejected with a 400 error instead of being silently ignored, so a mistyped setting never goes unnoticed. Tool calling and image input are not supported.
+Unknown fields are rejected with a 400 error instead of being silently ignored, so a mistyped setting never goes unnoticed. Image input is not supported.
 
 Reasoning text appears in a `reasoning` field next to `content`, in both normal and streamed replies.
 
@@ -520,6 +591,7 @@ These runs did not set a context length. At a context of 8192, `qwen3.5:9b` take
 
 ## Known limits and status
 
+- Ember and the file tools are new and only lightly tested.
 - The gateway, chat app and key system were built step by step. A streaming chat in `coding` mode was confirmed working. The **users system, the portal's user pages, the chat app's connection to the gateway, embeddings and per-user chats are new and have not been fully tested.** Expect rough edges and report them.
 - Memory and summaries use the same mode as the chat, so a small model may extract facts poorly or write weak summaries.
 - When memory or a summary is present, the app sends its own system message, so the mode's default `system` prompt is not added for that request.
