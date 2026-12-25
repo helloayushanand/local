@@ -55,8 +55,10 @@ bad_keys = {}  # address -> times of recent failed key checks
 
 
 class Message(BaseModel):
-    role: Literal["system", "developer", "user", "assistant"]
-    content: str | list[dict]
+    role: Literal["system", "developer", "user", "assistant", "tool"]
+    content: str | list[dict] | None = None
+    tool_calls: list[dict] | None = None  # on assistant messages: tools it asked for
+    tool_call_id: str | None = None  # on tool messages: which request this answers
 
 
 class ChatRequest(BaseModel):
@@ -84,6 +86,7 @@ class ChatRequest(BaseModel):
     think: bool | None = None
     reasoning_effort: Literal["none", "low", "medium", "high"] | None = None
     response_format: dict | None = None
+    tools: list[dict] | None = None
 
 
 def error_response(status, message):
@@ -156,11 +159,37 @@ def load_modes():
 
 
 def text_of(content):
+    if content is None:
+        return ""
     if isinstance(content, str):
         return content
     if any(part.get("type") != "text" for part in content):
         raise HTTPException(400, "Only text content is supported")
     return "".join(part.get("text", "") for part in content)
+
+
+def ollama_messages(messages):
+    """OpenAI sends tool arguments as a JSON string and links results by id.
+    Ollama wants the arguments as an object and links results by tool name."""
+    out, names = [], {}  # names: tool call id -> tool name
+    for m in messages:
+        item = {"role": "system" if m.role == "developer" else m.role,
+                "content": text_of(m.content)}
+        if m.tool_calls:
+            calls = []
+            for call in m.tool_calls:
+                try:
+                    name = call["function"]["name"]
+                    arguments = json.loads(call["function"]["arguments"] or "{}")
+                except (KeyError, TypeError, ValueError):
+                    raise HTTPException(400, "Invalid tool call in messages") from None
+                names[call.get("id")] = name
+                calls.append({"function": {"name": name, "arguments": arguments}})
+            item["tool_calls"] = calls
+        if m.role == "tool":
+            item["tool_name"] = names.get(m.tool_call_id, "")
+        out.append(item)
+    return out
 
 
 def build_body(req: ChatRequest):
@@ -169,8 +198,7 @@ def build_body(req: ChatRequest):
     mode = modes.get(req.model)
     if not mode:  # callers can only use the models you chose in modes.json
         raise HTTPException(404, f"Unknown model. Use one of: {', '.join(modes)}")
-    messages = [{"role": "system" if m.role == "developer" else m.role,
-                 "content": text_of(m.content)} for m in req.messages]
+    messages = ollama_messages(req.messages)
     if mode.get("system") and not any(m["role"] == "system" for m in messages):
         messages.insert(0, {"role": "system", "content": mode["system"]})
 
@@ -205,6 +233,8 @@ def build_body(req: ChatRequest):
             raise HTTPException(400, f"Unsupported response_format type: {kind}")
     if fmt:
         body["format"] = fmt
+    if req.tools:
+        body["tools"] = req.tools
     return body
 
 
@@ -213,12 +243,21 @@ def usage_of(part):
     return {"prompt_tokens": prompt, "completion_tokens": output, "total_tokens": prompt + output}
 
 
-def finish_of(part):
+def finish_of(part, called_tools=False):
+    if called_tools:
+        return "tool_calls"
     return "length" if part.get("done_reason") == "length" else "stop"
 
 
-def message_of(message):
+def message_of(message, first_index=0):
+    """An Ollama message in OpenAI's shape. first_index numbers tool calls across chunks."""
     out = {}
+    if message.get("tool_calls"):
+        out["tool_calls"] = [
+            {"index": first_index + i, "id": f"call_{uuid.uuid4().hex[:12]}", "type": "function",
+             "function": {"name": call["function"]["name"],
+                          "arguments": json.dumps(call["function"].get("arguments", {}))}}
+            for i, call in enumerate(message["tool_calls"])]
     if message.get("content"):
         out["content"] = message["content"]
     if message.get("thinking"):
@@ -264,7 +303,7 @@ async def stream_events(body, base, include_usage, usage_id, key_id):
     def failure(message):
         return f"data: {json.dumps({'error': {'message': message}})}\n\n"
 
-    chunks, final = 0, None
+    chunks, final, tool_count = 0, None, 0
     try:
         async with turn(key_id):
             await prepare(body)
@@ -282,13 +321,14 @@ async def stream_events(body, base, include_usage, usage_id, key_id):
                     if "error" in part:
                         yield failure(part["error"])
                         return
-                    delta = message_of(part.get("message", {}))
+                    delta = message_of(part.get("message", {}), tool_count)
+                    tool_count += len(delta.get("tool_calls", []))
                     if delta:
                         chunks += 1
                         yield event(choice(delta))
                     if part.get("done"):
                         final = part
-                        yield event(choice({}, finish_of(part)))
+                        yield event(choice({}, finish_of(part, tool_count > 0)))
                         if include_usage:
                             yield event([], usage=usage_of(part))
                     elif time.monotonic() > deadline:
@@ -326,7 +366,8 @@ async def chat(req: ChatRequest, key=Depends(auth)):
     keys.finish_request(usage_id, usage["prompt_tokens"], usage["completion_tokens"])
     message = {"role": "assistant", "content": "", **message_of(part.get("message", {}))}
     return {**base, "object": "chat.completion", "usage": usage,
-            "choices": [{"index": 0, "message": message, "finish_reason": finish_of(part)}]}
+            "choices": [{"index": 0, "message": message,
+                         "finish_reason": finish_of(part, "tool_calls" in message)}]}
 
 
 class EmbedRequest(BaseModel):

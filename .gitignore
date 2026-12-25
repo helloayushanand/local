@@ -11,6 +11,9 @@ __pycache__/
 data/*.db
 data/*.db-*
 data/connection.json
+data/webview/
+data/*.log
+app/icon.ico
 
 # Personal notes
 CLAUDE.md
