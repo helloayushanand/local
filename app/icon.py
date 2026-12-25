@@ -1,9 +1,9 @@
-"""Draws Karigar's icon (a two-tone pen nib on a dark tile) and saves it as icon.ico. Stdlib only."""
+"""Draws Karigar's icon (a two-tone pen nib on a dark tile) and saves it as karigar.ico. Stdlib only."""
 import struct
 import zlib
 from pathlib import Path
 
-ICON = Path(__file__).with_name("icon.ico")
+ICON = Path(__file__).with_name("karigar.ico")
 SIZES = (16, 24, 32, 48, 64, 256)
 SAMPLES = 4  # per pixel in each direction, to smooth the edges
 
