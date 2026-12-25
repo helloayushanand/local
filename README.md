@@ -4,7 +4,7 @@ Run open models on your own computer with [Ollama](https://ollama.com), and let 
 
 - **Gateway** (`gateway/`): an OpenAI-compatible API in front of Ollama, with users, API keys, limits and usage tracking.
 - **Portal** (`gateway/admin.py`): a local web page where the host adds users and creates their keys.
-- **Chat app** (`app/`): a chat interface that connects to a gateway with an address and an API key. It keeps chats and memory per user, on the user's own computer. In its own window it is called [Ember](#ember-desktop-app-and-file-tools).
+- **Chat app** (`app/`): a chat interface that connects to a gateway with an address and an API key. It keeps chats and memory per user, on the user's own computer. In its own window it is called [Karigar](#karigar-desktop-app-and-file-tools).
 - **Harness** (`harness/`): the tools that let a model find, read and create files, used by the chat app's `agent` mode and by a small terminal agent.
 
 Built and tried on Windows 11 with an RTX 5050 Laptop GPU (8 GB VRAM) and 16 GB RAM. The commands below are PowerShell, run from the repository root.
@@ -29,7 +29,7 @@ The host runs Ollama, the gateway and the portal. Everyone else, including the h
 | You are... | Read |
 |---|---|
 | Someone who was **given an address and an API key** | [Using the chat app](#using-the-chat-app), then [Using the API from code](#using-the-api-from-code) |
-| Wanting a **desktop window**, or a model that can **work with files** | [Ember: desktop app and file tools](#ember-desktop-app-and-file-tools) |
+| Wanting a **desktop window**, or a model that can **work with files** | [Karigar: desktop app and file tools](#karigar-desktop-app-and-file-tools) |
 | The **host** who wants to share models | [Hosting the gateway](#hosting-the-gateway), then [Sharing it over the internet](#sharing-it-over-the-internet) |
 | Looking for exact endpoints, limits and error codes | [API reference](#api-reference) |
 | Something is not working | [Troubleshooting](#troubleshooting) |
@@ -42,7 +42,7 @@ The host runs Ollama, the gateway and the portal. Everyone else, including the h
 | `app/backend.py` | The chat app's only connection to the gateway (chat, embeddings, who-am-I) |
 | `app/memory.py` | Long-term memory, per user |
 | `app/context.py` | Summarises long chats so they fit the model's context window |
-| `app/desktop.py`, `app/icon.py`, `install.cmd` | Ember: the chat app in its own window, its icon, and the desktop shortcut |
+| `app/desktop.py`, `app/icon.py`, `install.cmd` | Karigar: the chat app in its own window, its icon, and the desktop shortcut |
 | `harness/tools.py`, `harness/documents.py` | The file tools, and Word and PDF reading and writing |
 | `harness/agent.py` | A terminal agent that uses the same tools, small enough to read and learn from |
 | `documents/` | Uploaded and created documents. Git ignores it |
@@ -63,7 +63,7 @@ For people who were given a gateway address and an API key.
 
 ### What you need
 
-- Python 3.9 or newer. For plain chat in a browser there is nothing to install. The desktop window and Word or PDF files need a few packages: see [Ember](#ember-desktop-app-and-file-tools).
+- Python 3.9 or newer. For plain chat in a browser there is nothing to install. The desktop window and Word or PDF files need a few packages: see [Karigar](#karigar-desktop-app-and-file-tools).
 - The **gateway address** and your **API key** (it starts with `llm-`). The host gives you both.
 
 ### Start it
@@ -122,9 +122,9 @@ To start over, stop the app and delete the file. To back up, copy `data/chats.db
 
 ---
 
-## Ember: desktop app and file tools
+## Karigar: desktop app and file tools
 
-Ember is the chat app in its own window. It has been set up and tried on Windows only.
+Karigar is the chat app in its own window. It has been set up and tried on Windows only.
 
 ### Set it up
 
@@ -135,11 +135,11 @@ uv venv --python 3.12
 uv pip install pywebview -r harness\requirements.txt
 ```
 
-If you host the gateway, you already have `.venv`, so skip the first line. Then double-click `install.cmd` to put an **Ember** icon on your desktop.
+If you host the gateway, you already have `.venv`, so skip the first line. Then double-click `install.cmd` to put a **Karigar** icon on your desktop.
 
-On the host's computer, where `ollama\ollama.exe` is inside this folder, opening Ember also starts Ollama and the gateway if they are not running. A gateway that Ember started stops when you close the window, so start it by hand if other people need it. On every other computer Ember starts neither, and connects to the address you enter.
+On the host's computer, where `ollama\ollama.exe` is inside this folder, opening Karigar also starts Ollama and the gateway if they are not running. A gateway that Karigar started stops when you close the window, so start it by hand if other people need it. On every other computer Karigar starts neither, and connects to the address you enter.
 
-If Ember does not open, look in `data\desktop.log`.
+If Karigar does not open, look in `data\desktop.log`.
 
 ### Working with files
 
@@ -413,7 +413,7 @@ Current modes (starting values, not yet tuned):
 | Mode | Model | Context | Notes |
 |---|---|---|---|
 | `general` | `qwen3.5:9b` | 4096 | |
-| `agent` | `qwen3.5:9b` | 8192 | Low temperature. Ember gives the model file tools in this mode |
+| `agent` | `qwen3.5:9b` | 8192 | Low temperature. Karigar gives the model file tools in this mode |
 | `coding` | `qwen2.5-coder:7b` | 8192 | Low temperature, coding prompt |
 | `reasoning` | `deepseek-r1:8b` | 4096 | Thinking on |
 | `fast` | `qwen3.5:4b` | 4096 | Quickest |
@@ -591,7 +591,7 @@ These runs did not set a context length. At a context of 8192, `qwen3.5:9b` take
 
 ## Known limits and status
 
-- Ember and the file tools are new and only lightly tested.
+- Karigar and the file tools are new and only lightly tested.
 - The gateway, chat app and key system were built step by step. A streaming chat in `coding` mode was confirmed working. The **users system, the portal's user pages, the chat app's connection to the gateway, embeddings and per-user chats are new and have not been fully tested.** Expect rough edges and report them.
 - Memory and summaries use the same mode as the chat, so a small model may extract facts poorly or write weak summaries.
 - When memory or a summary is present, the app sends its own system message, so the mode's default `system` prompt is not added for that request.

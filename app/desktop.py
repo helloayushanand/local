@@ -1,4 +1,4 @@
-"""Ember: the chat app in its own window instead of a browser tab.
+"""Karigar: the chat app in its own window instead of a browser tab.
 
 Needs one package: uv pip install pywebview
 Run: python app/desktop.py, or use the desktop icon (made by install.cmd).
@@ -25,7 +25,7 @@ WINDOWLESS = sys.stderr is None or Path(sys.executable).stem.lower() == "pythonw
 if WINDOWLESS:
     DATA.mkdir(exist_ok=True)
     sys.stdout = sys.stderr = open(DATA / "desktop.log", "a", encoding="utf-8", buffering=1)
-    print(f"--- Ember starting {time.ctime()}")
+    print(f"--- Karigar starting {time.ctime()}")
 
 
 def report_crash(kind, error, trace):
@@ -33,7 +33,7 @@ def report_crash(kind, error, trace):
     if WINDOWLESS and sys.platform == "win32":
         ctypes.windll.user32.MessageBoxW(
             None, f"{kind.__name__}: {error}\n\nDetails are in data\\desktop.log",
-            "Ember could not start", 0x10)
+            "Karigar could not start", 0x10)
 
 
 sys.excepthook = report_crash
@@ -92,8 +92,8 @@ def main():
     if not icon.ICON.exists():
         icon.write()
     if sys.platform == "win32":  # so the taskbar treats this as its own app, not as Python
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Ember")
-    webview.create_window("Ember",f"http://{server.HOST}:{server.PORT}",
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Karigar")
+    webview.create_window("Karigar",f"http://{server.HOST}:{server.PORT}",
                           width=1200, height=800, min_size=(700, 500), text_select=True)
     # private_mode=False keeps the page's saved settings between launches.
     webview.start(private_mode=False, storage_path=str(DATA / "webview"), icon=str(icon.ICON))

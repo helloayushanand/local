@@ -1,4 +1,4 @@
-"""Draws Ember's icon (a flame on a dark tile) and saves it as icon.ico. Stdlib only."""
+"""Draws Karigar's icon (a two-tone pen nib on a dark tile) and saves it as icon.ico. Stdlib only."""
 import struct
 import zlib
 from pathlib import Path
@@ -7,19 +7,50 @@ ICON = Path(__file__).with_name("icon.ico")
 SIZES = (16, 24, 32, 48, 64, 256)
 SAMPLES = 4  # per pixel in each direction, to smooth the edges
 
-# Outlines in a 0..1 square: a start point, then Bezier segments (control, control, end).
-FLAME = ((0.54, 0.11), [
-    ((0.57, 0.29), (0.80, 0.39), (0.79, 0.62)),
-    ((0.78, 0.79), (0.66, 0.89), (0.50, 0.89)),
-    ((0.33, 0.89), (0.21, 0.78), (0.21, 0.62)),
-    ((0.21, 0.50), (0.28, 0.42), (0.35, 0.34)),
-    ((0.35, 0.43), (0.38, 0.49), (0.44, 0.50)),
-    ((0.38, 0.35), (0.44, 0.21), (0.54, 0.11))])
-CORE = ((0.52, 0.48), [
-    ((0.55, 0.59), (0.66, 0.63), (0.66, 0.74)),
-    ((0.66, 0.82), (0.59, 0.87), (0.50, 0.87)),
-    ((0.41, 0.87), (0.35, 0.82), (0.35, 0.74)),
-    ((0.35, 0.64), (0.49, 0.60), (0.52, 0.48))])
+# Outlines are drawn on a 64 x 64 grid: a start point, then Bezier segments (control, control, end).
+def curve(start, *segments):
+    return (tuple(v / 64 for v in start),
+            [tuple(tuple(v / 64 for v in point) for point in segment) for segment in segments])
+
+
+def line(p, q):
+    """A straight segment, written as a Bezier curve."""
+    return tuple(tuple(a + (b - a) * t for a, b in zip(p, q)) for t in (1 / 3, 2 / 3, 1))
+
+
+def straight(*points):
+    return curve(points[0], *(line(p, q) for p, q in zip(points, points[1:])))
+
+
+def nib_half(side):
+    """One half of the nib: side is -1 for the left, 1 for the right."""
+    def x(offset):
+        return 32 + side * offset
+    return curve((32, 8),
+                 ((x(3), 17), (x(15), 25), (x(15), 35)),
+                 ((x(15), 40), (x(11), 45), (x(9), 49)),
+                 line((x(9), 49), (32, 49)))
+
+
+def circle(cx, cy, r):
+    k = 0.5523 * r
+    return curve((cx + r, cy),
+                 ((cx + r, cy + k), (cx + k, cy + r), (cx, cy + r)),
+                 ((cx - k, cy + r), (cx - r, cy + k), (cx - r, cy)),
+                 ((cx - r, cy - k), (cx - k, cy - r), (cx, cy - r)),
+                 ((cx + k, cy - r), (cx + r, cy - k), (cx + r, cy)))
+
+
+TILE, LIGHT, DARK = (28, 27, 34), (255, 208, 137), (232, 119, 46)
+# Drawn in this order, each on top of the one before.
+SHAPES = (
+    (nib_half(-1), LIGHT),
+    (nib_half(1), DARK),
+    (straight((22, 52), (32, 52), (32, 57), (22, 57)), LIGHT),  # collar
+    (straight((32, 52), (42, 52), (42, 57), (32, 57)), DARK),
+    (straight((30.5, 9), (33.5, 9), (33.5, 31), (30.5, 31)), TILE),  # slit
+    (circle(32, 34, 4.5), TILE),
+)
 
 
 def polygon(shape, steps=24):
@@ -44,29 +75,23 @@ def spans(points, y):
 
 
 def tile_span(y, radius=0.22):
-    """The rounded square behind the flame."""
+    """The rounded square behind the nib."""
     edge = min(y, 1 - y)
     inset = radius - (radius ** 2 - (radius - edge) ** 2) ** 0.5 if edge < radius else 0
     return [(inset, 1 - inset)]
 
 
-def mix(top, bottom, t):
-    return tuple(round(a + (b - a) * t) for a, b in zip(top, bottom))
-
-
 def render(size):
     """RGBA pixel rows for one icon size."""
     n = size * SAMPLES
-    flame, core = polygon(FLAME), polygon(CORE)
+    shapes = [(polygon(shape), colour) for shape, colour in SHAPES]
     rows = []
     for py in range(size):
         lines = []
         for sy in range(SAMPLES):
             y = (py * SAMPLES + sy + 0.5) / n
             line = [None] * n  # None is transparent
-            layers = ((tile_span(y), (31, 29, 28)),
-                      (spans(flame, y), mix((255, 184, 46), (232, 62, 30), y)),
-                      (spans(core, y), mix((255, 240, 170), (255, 170, 40), y)))
+            layers = [(tile_span(y), TILE)] + [(spans(points, y), colour) for points, colour in shapes]
             for stretches, colour in layers:
                 for left, right in stretches:
                     a, b = max(0, round(left * n)), min(n, round(right * n))

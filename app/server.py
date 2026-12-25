@@ -242,7 +242,7 @@ class Handler(BaseHTTPRequestHandler):
         if not owner:
             return
         if self.path == "/api/open":
-            # Only files in documents/, and only the types Ember makes, so nothing runs.
+            # Only files in documents/, and only the types Karigar makes, so nothing runs.
             file = tools.OUTPUT / Path(str(req.get("name", ""))).name
             if file.suffix.lower() not in tools.documents.WRITABLE or not file.is_file():
                 return self.send({"error": "No such document"}, status=404)

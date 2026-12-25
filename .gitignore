@@ -25,3 +25,6 @@ USER_GUIDE.md
 # Secrets and local settings
 .env
 .claude/settings.local.json
+
+# Local roadmap
+ROADMAP.md
