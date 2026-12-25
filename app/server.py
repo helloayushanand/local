@@ -4,19 +4,28 @@ Run: python app/server.py    then open http://127.0.0.1:8000 and paste the gatew
 Chats and memory are saved on this computer, separately for each gateway user.
 """
 import json
+import os
 import sqlite3
+import sys
 import time
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import backend
 import context
 import memory
 
 HERE = Path(__file__).parent
+sys.path.append(str(HERE.parent / "harness"))
+import tools  # noqa: E402  (from harness/)
+
 DB = HERE.parent / "data" / "chats.db"
 HOST, PORT = "127.0.0.1", 8000
+AGENT_MODE = "agent"  # in this mode the model may use the tools
+UPLOADABLE = (".docx", ".pdf", ".txt", ".md", ".csv")
+MAX_UPLOAD = 20_000_000  # the reader's limit for Word and PDF files
 
 
 def query(sql, args=()):
@@ -92,6 +101,14 @@ def snippets():
     return [{"title": title, "code": code.replace("BASE", backend.url).replace("MODE", mode)}
             for title, code in texts] + [{"title": "Modes you can use as the model name",
                                           "code": ", ".join(backend.modes)}]
+
+
+def add_tool_instructions(messages):
+    """Tell the model about its job, keeping the memories and summary already there."""
+    if messages and messages[0]["role"] == "system":
+        messages[0]["content"] = tools.SYSTEM + "\n\n" + messages[0]["content"]
+    else:
+        messages.insert(0, {"role": "system", "content": tools.SYSTEM})
 
 
 class BrowserGone(Exception):
@@ -179,9 +196,26 @@ class Handler(BaseHTTPRequestHandler):
             query("DELETE FROM chats WHERE id=?", (item,))
         self.send({"ok": True})
 
+    def upload(self):
+        """Save a file from the upload button into documents/. The body is the file itself."""
+        if not self.gate():
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        if not 0 < length <= MAX_UPLOAD:
+            return self.send({"error": "The file is empty or larger than 20 MB"}, status=413)
+        name = parse_qs(urlsplit(self.path).query).get("name", [""])[0]
+        try:
+            stem, suffix = tools.documents.safe_name(name, UPLOADABLE)
+            file = tools.documents.save(tools.OUTPUT, stem, suffix, self.rfile.read(length))
+        except (ValueError, OSError) as e:
+            return self.send({"error": str(e)}, status=400)
+        self.send({"name": file.name})
+
     def do_POST(self):
+        if self.allowed() and urlsplit(self.path).path == "/api/upload":
+            return self.upload()
         if not self.allowed() or self.path not in (
-                "/api/chat", "/api/memories", "/api/connect", "/api/disconnect"):
+                "/api/chat", "/api/memories", "/api/connect", "/api/disconnect", "/api/open"):
             return self.send({"error": "forbidden"}, status=403)
         try:
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
@@ -207,6 +241,18 @@ class Handler(BaseHTTPRequestHandler):
         owner = self.gate()
         if not owner:
             return
+        if self.path == "/api/open":
+            # Only files in documents/, and only the types Ember makes, so nothing runs.
+            file = tools.OUTPUT / Path(str(req.get("name", ""))).name
+            if file.suffix.lower() not in tools.documents.WRITABLE or not file.is_file():
+                return self.send({"error": "No such document"}, status=404)
+            if not hasattr(os, "startfile"):  # Windows only
+                return self.send({"error": f"Open it from {tools.OUTPUT}"}, status=400)
+            try:
+                os.startfile(file)
+            except OSError as e:
+                return self.send({"error": str(e)}, status=400)
+            return self.send({"ok": True})
         if self.path == "/api/memories":
             fact = req.get("content", "").strip()
             if fact:
@@ -231,6 +277,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/x-ndjson")
         self.end_headers()
         content, thinking, stats, used = "", "", "", 0
+        ran_tools = False
 
         def emit(obj):
             try:
@@ -273,21 +320,61 @@ class Handler(BaseHTTPRequestHandler):
                 emit({"warning": "This is close to or over the context limit; "
                                  "the model may not see all of it."})
             emit({"status": "Waiting for the model (loading it can take a while)…"})
-            usage, started = {}, None
-            with closing(backend.stream(mode, messages, think)) as events:
-                for kind, value in events:
-                    if kind == "usage":
-                        usage = value
-                        continue
-                    started = started or time.monotonic()
-                    if kind == "content":
-                        content += value
-                    else:
-                        thinking += value
-                    emit({"content": value if kind == "content" else "",
-                          "thinking": value if kind == "thinking" else "", "stats": ""})
-            tokens = usage.get("completion_tokens", 0)
-            used = usage.get("prompt_tokens", 0) + tokens
+            agent = mode == AGENT_MODE
+            if agent:
+                add_tool_instructions(messages)
+            # The agent loop: call the model until it answers without asking for a tool.
+            # Other modes get no tools, so they go round once.
+            for _ in range(tools.MAX_STEPS):
+                if agent:
+                    tools.trim(messages, limit)
+                reply, calls, usage, started = "", [], {}, None
+                with closing(backend.stream(mode, messages, think,
+                                            tools.TOOLS if agent else None)) as events:
+                    for kind, value in events:
+                        if kind == "usage":
+                            usage = value
+                            continue
+                        if kind == "tool_call":
+                            calls.append(value)
+                            continue
+                        started = started or time.monotonic()
+                        if kind == "content":
+                            # A blank line between what was said before and after a tool.
+                            piece = "\n\n" + value if content and not reply else value
+                            reply += value
+                            content += piece
+                        else:
+                            piece = value
+                            thinking += value
+                        emit({"content": piece if kind == "content" else "",
+                              "thinking": piece if kind == "thinking" else "", "stats": ""})
+                tokens = usage.get("completion_tokens", 0)
+                used = usage.get("prompt_tokens", 0) + tokens
+                if not calls:
+                    break
+                ran_tools = True
+                messages.append({"role": "assistant", "content": reply, "tool_calls": calls})
+                for call in calls:
+                    name, arguments = call["function"]["name"], call["function"]["arguments"]
+                    emit({"status": f"Running {name}…"})
+                    result = tools.run(
+                        call,
+                        lambda prompt: backend.chat(
+                            mode, [{"role": "user", "content": prompt}], max_tokens=300
+                            if prompt.startswith("This is part") else 700),
+                        lambda status: emit({"status": status}))
+                    emit({"tool": f"{name} {arguments}", "result": result})
+                    if name == "create_document" and result.startswith("Created "):
+                        emit({"document": {"name": Path(result).name,  # for the side panel
+                                           "content": json.loads(arguments)["content"]}})
+                    messages.append({"role": "tool", "tool_call_id": call["id"],
+                                     "content": result})
+            else:
+                emit({"warning": f"Stopped after {tools.MAX_STEPS} steps without an answer."})
+            if ran_tools and used > 0.9 * limit:
+                emit({"warning": "What was read nearly fills the model's memory, so it may "
+                                 "have missed parts. Ask in a new chat, about less at once."})
             if started and tokens and time.monotonic() - started > 0.2:
                 stats = f"{tokens} tokens, {tokens / (time.monotonic() - started):.1f} tok/s"
                 emit({"stats": stats})
@@ -312,7 +399,9 @@ class Handler(BaseHTTPRequestHandler):
             if content or thinking:  # nothing to learn from a failed request
                 notify({"status": "Updating memory…"})
                 notify({"memory_changes": memory.learn(owner, text, mode, cid)})
-            if context.needs_compaction(cid, used, limit):
+            # Tool results are not saved with the chat, so they don't count towards summarising.
+            history = context.estimate(context.build(cid, [])) if ran_tools else used
+            if context.needs_compaction(cid, history, limit):
                 compact()
             notify({"status": ""})
 

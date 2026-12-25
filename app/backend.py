@@ -126,11 +126,14 @@ def chat(mode, messages, schema=None, max_tokens=None):
         return json.load(r)["choices"][0]["message"].get("content") or ""
 
 
-def stream(mode, messages, think):
-    """Yield ("thinking" | "content", text) pieces, then ("usage", totals).
+def stream(mode, messages, think, tools=None):
+    """Yield ("thinking" | "content", text) pieces, ("tool_call", call) for each tool the
+    model asks for, and ("usage", totals).
     Closing the generator closes the connection, which stops the model."""
     body = {"model": mode, "messages": messages, "think": think, "stream": True,
             "stream_options": {"include_usage": True}}
+    if tools:
+        body["tools"] = tools
     with open_url("/v1/chat/completions", body) as r:
         for raw in r:
             line = raw.decode("utf-8", "replace").strip()
@@ -150,6 +153,9 @@ def stream(mode, messages, think):
                     yield "thinking", delta["reasoning"]
                 if delta.get("content"):
                     yield "content", delta["content"]
+                for call in delta.get("tool_calls", []):
+                    yield "tool_call", {"id": call["id"], "type": "function",
+                                        "function": call["function"]}
 
 
 def embed(text):

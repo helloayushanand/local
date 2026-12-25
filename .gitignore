@@ -14,6 +14,7 @@ data/connection.json
 data/webview/
 data/*.log
 app/icon.ico
+/documents/
 
 # Personal notes
 CLAUDE.md

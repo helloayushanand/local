@@ -1,7 +1,8 @@
-"""A small agent harness, built step by step.
+"""A small agent harness, built step by step. The tools are in tools.py.
 
 Step 1: a chat loop in the terminal.
 Step 2: one tool (read_file) and the agent loop.
+Step 3: finding files (list_files, search_files) and reading long files in parts.
 
     $env:LLM_API_KEY = "<a key from the portal>"
     python harness\\agent.py            # agent mode
@@ -12,66 +13,25 @@ import os
 import sys
 import urllib.error
 import urllib.request
-from pathlib import Path
+
+import tools
 
 URL = os.environ.get("LLM_URL", "http://127.0.0.1:8001") + "/v1/chat/completions"
 KEY = os.environ.get("LLM_API_KEY", "")
-ROOT = Path.cwd().resolve()  # the tools may only look inside this folder
-MAX_FILE_CHARS = 8000  # about 2000 tokens; a whole big file would fill the context
-MAX_STEPS = 10  # model calls per question, so a confused model cannot loop forever
-SYSTEM = ("You are a coding assistant working in the user's project folder. "
-          "Use the read_file tool to look at files. Never guess what a file contains. "
-          "Be concise.")
+CONTEXT = 8192  # num_ctx of the agent mode in gateway\modes.json
 
 
-# --- Tools ---------------------------------------------------------------
-# A tool is two things: a Python function, and a description the model reads.
-
-def read_file(path):
-    target = (ROOT / path).resolve()  # resolve() removes any ".." tricks
-    if not target.is_relative_to(ROOT):
-        return "Error: that path is outside the project folder."
-    if target.name.startswith(".env") and target.name != ".env.example":
-        return "Error: this file holds secrets and may not be read."
-    if not target.is_file():
-        return f"Error: no file at {path}"
-    text = target.read_text(encoding="utf-8", errors="replace")
-    if len(text) > MAX_FILE_CHARS:
-        text = text[:MAX_FILE_CHARS] + "\n[file cut off here, it is longer]"
-    return text
+def open_request(body):
+    request = urllib.request.Request(URL, json.dumps(body).encode(), {
+        "Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
+    return urllib.request.urlopen(request, timeout=300)
 
 
-FUNCTIONS = {"read_file": read_file}
-
-TOOLS = [{
-    "type": "function",
-    "function": {
-        "name": "read_file",
-        "description": "Read a text file in the project folder.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string",
-                         "description": "Path relative to the project folder, e.g. README.md"}},
-            "required": ["path"],
-        },
-    },
-}]
-
-
-def run_tool(call):
-    """Run what the model asked for. Errors go back to the model as text,
-    so it can correct itself instead of crashing the harness."""
-    name, arguments = call["function"]["name"], call["function"]["arguments"]
-    print(f"\n[tool] {name} {arguments}")
-    if name not in FUNCTIONS:
-        return f"Error: there is no tool called {name}"
-    try:
-        result = FUNCTIONS[name](**json.loads(arguments))
-    except Exception as e:
-        result = f"Error: {e}"
-    print(f"[tool] returned {len(result)} characters")
-    return result
+def ask_once(mode, prompt):
+    """One reply to one prompt, with no history and no tools. Used for summarising."""
+    body = {"model": mode, "messages": [{"role": "user", "content": prompt}], "max_tokens": 700}
+    with open_request(body) as response:
+        return json.load(response)["choices"][0]["message"].get("content") or ""
 
 
 # --- Talking to the model ------------------------------------------------
@@ -79,11 +39,9 @@ def run_tool(call):
 def ask(mode, messages):
     """Send the conversation and the tool descriptions to the model.
     Yields ("text", piece), ("tool_call", call) and ("usage", token counts)."""
-    body = {"model": mode, "messages": messages, "tools": TOOLS, "stream": True,
+    body = {"model": mode, "messages": messages, "tools": tools.TOOLS, "stream": True,
             "stream_options": {"include_usage": True}}
-    request = urllib.request.Request(URL, json.dumps(body).encode(), {
-        "Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=300) as response:
+    with open_request(body) as response:
         # A streamed reply is a series of lines that look like: data: {...json...}
         for raw in response:
             line = raw.decode().strip()
@@ -111,7 +69,8 @@ def ask(mode, messages):
 
 def run_turn(mode, messages):
     """Call the model until it answers without asking for a tool."""
-    for _ in range(MAX_STEPS):
+    for _ in range(tools.MAX_STEPS):
+        tools.trim(messages, CONTEXT)
         reply, calls, usage = "", [], None
         print()
         for kind, value in ask(mode, messages):
@@ -134,10 +93,12 @@ def run_turn(mode, messages):
         if not calls:
             return  # a normal answer: the turn is over
         for call in calls:
-            messages.append({"role": "tool", "tool_call_id": call["id"],
-                             "content": run_tool(call)})
+            print(f"\n[tool] {call['function']['name']} {call['function']['arguments']}")
+            result = tools.run(call, lambda prompt: ask_once(mode, prompt), print)
+            print(f"[tool] returned {len(result)} characters")
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
         # ...and go round again, so the model can read the results.
-    print(f"[stopped after {MAX_STEPS} steps]")
+    print(f"[stopped after {tools.MAX_STEPS} steps]")
 
 
 def main():
@@ -147,9 +108,9 @@ def main():
 
     # This list is the model's entire memory. It keeps nothing between requests,
     # so we send the whole list every time.
-    messages = [{"role": "system", "content": SYSTEM}]
+    messages = [{"role": "system", "content": tools.SYSTEM}]
 
-    print(f"Mode: {mode}. Folder: {ROOT}")
+    print(f"Mode: {mode}. Folder: {tools.ROOT}")
     print("/history shows what is sent, /clear forgets, /exit quits.")
     while True:
         try:

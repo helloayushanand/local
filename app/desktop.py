@@ -11,18 +11,38 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-
-import webview
-
-import backend
-import icon
-import server
 
 ROOT = Path(__file__).parent.parent
 DATA = ROOT / "data"
 OLLAMA = ROOT / "ollama" / "ollama.exe"
+
+# Started from the icon there is no console, so output and errors go to data/desktop.log.
+# This comes before the other imports, so that a failure in one of them is recorded too.
+WINDOWLESS = sys.stderr is None or Path(sys.executable).stem.lower() == "pythonw"
+if WINDOWLESS:
+    DATA.mkdir(exist_ok=True)
+    sys.stdout = sys.stderr = open(DATA / "desktop.log", "a", encoding="utf-8", buffering=1)
+    print(f"--- Ember starting {time.ctime()}")
+
+
+def report_crash(kind, error, trace):
+    traceback.print_exception(kind, error, trace)
+    if WINDOWLESS and sys.platform == "win32":
+        ctypes.windll.user32.MessageBoxW(
+            None, f"{kind.__name__}: {error}\n\nDetails are in data\\desktop.log",
+            "Ember could not start", 0x10)
+
+
+sys.excepthook = report_crash
+
+import webview  # noqa: E402
+
+import backend  # noqa: E402
+import icon  # noqa: E402
+import server  # noqa: E402
 
 
 def listening(port):
@@ -59,10 +79,6 @@ def start_models():
 
 def main():
     DATA.mkdir(exist_ok=True)
-    # pythonw.exe (no console) has no output streams, and the request logger needs one.
-    if sys.stderr is None:
-        sys.stdout = sys.stderr = open(DATA / "desktop.log", "a", encoding="utf-8", buffering=1)
-
     gateway = start_models()
 
     # If server.py is already running, only open a window onto it.
